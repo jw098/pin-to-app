@@ -30,61 +30,122 @@ def sections(text):
     return out
 
 
+class Launcher:
+    """A .desktop file, split into sections."""
+
+    def __init__(self, filename):
+        with open(filename, encoding="utf-8") as h:
+            self.secs = sections(h.read())
+        self.main = next(s for s in self.secs if s[0] == "[Desktop Entry]")[1]
+
+    def get(self, key, lines=None):
+        return next((l.split("=", 1)[1].strip()
+                     for l in (self.main if lines is None else lines)
+                     if re.match(key + r"\s*=", l)), "")
+
+    def put(self, key, value):
+        main = self.main
+        main[:] = [l for l in main if not re.match(key + r"\s*=", l)]
+        while main and not main[-1].strip():
+            main.pop()
+        main.extend([f"{key}={value}", ""])
+
+    def actions(self):
+        return [a for a in self.get("Actions").split(";") if a]
+
+    def command(self):
+        """The Exec line, and the padding that save() added to it."""
+        return re.fullmatch(r"(.*?)((?:\\s)*)", self.get("Exec")).groups()
+
+    def save(self, target, actions):
+        self.put("Actions", "".join(a + ";" for a in actions))
+        # GNOME only reloads an app if its command, name or icon changed, not its
+        # actions, so vary the number of harmless trailing spaces ("\\s") each time.
+        command, pad = self.command()
+        if command:
+            self.put("Exec", command + "\\s" * (len(pad) // 2 % 20 + 1))
+        tmp = target + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as h:
+            for head, lines in self.secs:
+                h.write("".join(l + "\n" for l in ([head] if head else []) + lines))
+        os.replace(tmp, target)
+
+
+def fill(command, uri, path):
+    """Put the file into an Exec line in place of its %u, %U, %f or %F."""
+    def swap(m):
+        token = m[0]
+        if re.fullmatch(r"""(["']?)%[uUfF]\1""", token):
+            return quote(uri if token.strip("\"'") in ("%u", "%U") else path)
+        if re.search(r"%[uUfF]", token.replace("%%", "")):
+            # Such as sh -c "app %f", where the name could run as shell code.
+            raise ValueError("its app uses a command that can't be pinned to")
+        return token
+
+    # Tokens: %%, a placeholder (maybe quoted), or any other quoted text, in
+    # which a backslash is doubled because this is the raw line from the file.
+    new = re.sub(r"""%%|(["']?)%[uUfF]\1|"(?:\\\\.|[^"])*"|'[^']*'""", swap, command)
+    return new if new != command else f"{command} {quote(path)}"
+
+
+def pinned_in(folder, header):
+    """Launchers that have this pin, whatever the default app is now."""
+    for root, _, names in os.walk(folder):
+        for name in names:
+            filename = os.path.join(root, name)
+            if name.endswith(".desktop") and os.path.isfile(filename):
+                with open(filename, "rb") as h:
+                    if header.encode() in h.read().splitlines():
+                        yield filename
+
+
 def toggle(path):
-    f = Gio.File.new_for_path(path)
     name = os.path.basename(path)
+    folder = os.path.join(GLib.get_user_data_dir(), "applications")
+    aid = "pin-" + hashlib.sha1(os.fsencode(path)).hexdigest()[:10]
+    header = f"[Desktop Action {aid}]"
+
+    found = list(pinned_in(folder, header))
+    if found:
+        apps = []
+        for filename in found:
+            entry = Launcher(filename)
+            entry.secs = [s for s in entry.secs if s[0] != header]
+            entry.save(filename, [a for a in entry.actions() if a != aid])
+            apps.append(entry.get("Name"))
+        return f"Unpinned {name} from {', '.join(apps)}"
+
+    f = Gio.File.new_for_path(path)
     ctype = f.query_info("standard::content-type", 0, None).get_content_type()
     app = Gio.AppInfo.get_default_for_type(ctype, False)
     if app is None or not app.get_id() or not app.get_filename():
         return f"No default app found for {name}"
-    with open(app.get_filename(), encoding="utf-8") as h:
-        secs = sections(h.read())
-    main = next(s for s in secs if s[0] == "[Desktop Entry]")[1]
-    get = lambda k: next((l.split("=", 1)[1].strip() for l in main
-                          if re.match(k + r"\s*=", l)), "")
+    entry = Launcher(app.get_filename())
+    command = entry.command()[0]
+    if not command:
+        raise ValueError(f"{app.get_display_name()} has no command to open files")
+    if entry.get("DBusActivatable").lower() == "true":
+        # Otherwise the app itself is asked to run the pin, and ignores it. But
+        # then its own actions need commands too.
+        for action in entry.actions():
+            lines = next((s[1] for s in entry.secs
+                          if s[0] == f"[Desktop Action {action}]"), None)
+            if lines is not None and not entry.get("Exec", lines):
+                raise ValueError(f"it would break {app.get_display_name()}'s own menu")
+        entry.put("DBusActivatable", "false")
 
-    def put(k, v):
-        main[:] = [l for l in main if not re.match(k + r"\s*=", l)]
-        while main and not main[-1].strip():
-            main.pop()
-        main.extend([f"{k}={v}", ""])
-
-    command, pad = re.fullmatch(r"(.*?)((?:\\s)*)", get("Exec")).groups()
-    aid = "pin-" + hashlib.sha1(os.fsencode(path)).hexdigest()[:10]
-    header = f"[Desktop Action {aid}]"
-    actions = [a for a in get("Actions").split(";") if a]
-    if aid in actions:
-        actions.remove(aid)
-        secs = [s for s in secs if s[0] != header]
-        verb = "Unpinned"
-    else:
-        cmd = re.sub(r"\s%[ick]", "", command)
-        uri, quoted = quote(f.get_uri()), quote(path)
-        new = re.sub(r"%[uUfF]", lambda m: uri if m[0] in ("%u", "%U") else quoted, cmd)
-        if new == cmd:
-            new += " " + quoted
-        actions.append(aid)
-        label = name.replace("\\", "\\\\").replace("\n", " ").replace("\r", " ")
-        secs.append([header, [f"Name={label}", f"Exec={new}", ""]])
-        verb = "Pinned"
-    put("Actions", "".join(a + ";" for a in actions))
-    # GNOME only reloads an app if its command, name or icon changed, not its
-    # actions, so vary the number of harmless trailing spaces ("\\s") each time.
-    if command:
-        put("Exec", command + "\\s" * (len(pad) // 2 % 20 + 1))
-    # Otherwise the app itself is asked to run the pin, and ignores it.
-    if get("DBusActivatable").lower() == "true":
-        put("DBusActivatable", "false")
-
-    folder = os.path.join(GLib.get_user_data_dir(), "applications")
+    cmd = re.sub(r"\s%[ick]", "", command)
+    label = name.replace("\\", "\\\\").replace("\n", " ").replace("\r", " ")
+    entry.secs.append([header, [f"Name={label}",
+                                f"Exec={fill(cmd, f.get_uri(), path)}", ""]])
+    # Write back to the launcher in use if it's already the user's own, as it
+    # may be in a subfolder. Otherwise make a local copy.
+    target = app.get_filename()
+    if not target.startswith(folder + os.sep):
+        target = os.path.join(folder, app.get_id())
     os.makedirs(folder, exist_ok=True)
-    target = os.path.join(folder, app.get_id())
-    tmp = target + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as h:
-        for head, lines in secs:
-            h.write("".join(l + "\n" for l in ([head] if head else []) + lines))
-    os.replace(tmp, target)
-    return f"{verb} {name} in {app.get_display_name()}"
+    entry.save(target, entry.actions() + [aid])
+    return f"Pinned {name} in {app.get_display_name()}"
 
 
 if len(sys.argv) < 2:
