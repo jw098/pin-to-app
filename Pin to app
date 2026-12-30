@@ -1,14 +1,22 @@
 #!/usr/bin/python3
 """Files (Nautilus) script: pin/unpin files in their default app's dock menu.
-Install in ~/.local/share/nautilus/scripts/ and make it executable."""
+Install in ~/.local/share/nautilus/scripts/ and make it executable.
+A copy named "Pin to VS Code" pins to VS Code instead of the default app."""
 import hashlib, os, re, subprocess, sys
 import gi
 from gi.repository import Gio, GLib
 
+TITLE = os.path.basename(sys.argv[0])
+TO_CODE = TITLE.startswith("Pin to VS Code")
+# VS Code renamed its launcher from code.desktop, so look for the new name first.
+CODE_IDS = ("com.microsoft.VSCode.desktop", "code.desktop",                 # .deb
+            "code_com.microsoft.VSCode.desktop", "code_code.desktop",       # Snap
+            "com.visualstudio.code.desktop")                                # Flatpak
+
 
 def notify(msg):
     try:
-        subprocess.run(["notify-send", "Pin to app", msg], check=False)
+        subprocess.run(["notify-send", TITLE, msg], check=False)
     except FileNotFoundError:
         print(msg)
 
@@ -88,8 +96,9 @@ def fill(command, uri, path):
     return new if new != command else f"{command} {quote(path)}"
 
 
-def pinned_in(folder, header):
+def pinned_in(folder, aid):
     """Launchers that have this pin, whatever the default app is now."""
+    header = f"[Desktop Action {aid}]"
     for root, _, names in os.walk(folder):
         for name in names:
             filename = os.path.join(root, name)
@@ -99,27 +108,42 @@ def pinned_in(folder, header):
                         yield filename
 
 
+def find_app(f):
+    if TO_CODE:
+        apps = {a.get_id(): a for a in Gio.AppInfo.get_all()}
+        return next((apps[i] for i in CODE_IDS if i in apps), None)
+    ctype = f.query_info("standard::content-type", 0, None).get_content_type()
+    return Gio.AppInfo.get_default_for_type(ctype, False)
+
+
+def unpin(filename, aid):
+    entry = Launcher(filename)
+    entry.secs = [s for s in entry.secs if s[0] != f"[Desktop Action {aid}]"]
+    entry.save(filename, [a for a in entry.actions() if a != aid])
+    return entry.get("Name")
+
+
 def toggle(path):
     name = os.path.basename(path)
     folder = os.path.join(GLib.get_user_data_dir(), "applications")
-    aid = "pin-" + hashlib.sha1(os.fsencode(path)).hexdigest()[:10]
-    header = f"[Desktop Action {aid}]"
+    # The two scripts use different ids, so that each only undoes its own pins.
+    digest = hashlib.sha1(os.fsencode(path)).hexdigest()[:10]
+    aid, other = "pin-" + digest, "pin-code-" + digest
+    if TO_CODE:
+        aid, other = other, aid
 
-    found = list(pinned_in(folder, header))
+    found = list(pinned_in(folder, aid))
     if found:
-        apps = []
-        for filename in found:
-            entry = Launcher(filename)
-            entry.secs = [s for s in entry.secs if s[0] != header]
-            entry.save(filename, [a for a in entry.actions() if a != aid])
-            apps.append(entry.get("Name"))
+        apps = [unpin(filename, aid) for filename in found]
         return f"Unpinned {name} from {', '.join(apps)}"
 
     f = Gio.File.new_for_path(path)
-    ctype = f.query_info("standard::content-type", 0, None).get_content_type()
-    app = Gio.AppInfo.get_default_for_type(ctype, False)
+    app = find_app(f)
     if app is None or not app.get_id() or not app.get_filename():
-        return f"No default app found for {name}"
+        return "VS Code not found" if TO_CODE else f"No default app found for {name}"
+    # The other script may have pinned it to this same app.
+    if app.get_filename() in pinned_in(folder, other):
+        return f"Unpinned {name} from {unpin(app.get_filename(), other)}"
     entry = Launcher(app.get_filename())
     command = entry.command()[0]
     if not command:
@@ -136,8 +160,8 @@ def toggle(path):
 
     cmd = re.sub(r"\s%[ick]", "", command)
     label = name.replace("\\", "\\\\").replace("\n", " ").replace("\r", " ")
-    entry.secs.append([header, [f"Name={label}",
-                                f"Exec={fill(cmd, f.get_uri(), path)}", ""]])
+    entry.secs.append([f"[Desktop Action {aid}]", [
+        f"Name={label}", f"Exec={fill(cmd, f.get_uri(), path)}", ""]])
     # Write back to the launcher in use if it's already the user's own, as it
     # may be in a subfolder. Otherwise make a local copy.
     target = app.get_filename()

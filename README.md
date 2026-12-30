@@ -2,6 +2,7 @@
 
 Windows-style "pin file to program" for Ubuntu (GNOME). Pin a file from the
 Files app, and it appears when you right-click its default program in the dock.
+You can also pin folders and files to VS Code.
 
 ## Install
 
@@ -19,11 +20,23 @@ Files app, and it appears when you right-click its default program in the dock.
    install -D -m 755 "Pin to app" ~/.local/share/nautilus/scripts/"Pin to app"
    ```
 
+3. Optional: to add **Pin to VS Code**, install a second copy under that name.
+   The script checks its own name to decide where to pin:
+
+   ```bash
+   install -D -m 755 "Pin to app" ~/.local/share/nautilus/scripts/"Pin to VS Code"
+   ```
+
+To update, run `git pull` and repeat the install commands you used.
+
 ## Use
 
 - **Pin:** in Files, right-click a file and choose **Scripts > Pin to app**.
 - **Open:** right-click the program in the dock and click the file's name.
 - **Unpin:** choose **Scripts > Pin to app** on the same file again.
+
+**Pin to VS Code** works the same way, but always pins to VS Code. Use it for
+folders, which **Pin to app** normally pins to Files.
 
 Changes take about 5 seconds to reach the dock. You don't need to log out.
 
@@ -39,7 +52,7 @@ system's original launcher.
 
 ## Limits
 
-- Files are pinned only to their default program.
+- Files are pinned only to their default program or VS Code.
 - Moving or renaming a file breaks its pin.
 - The local launcher copy doesn't pick up later updates to the original, and it
   stays after the last pin is removed.
@@ -47,7 +60,7 @@ system's original launcher.
   as running until you close and reopen it.
 
 Tested on Ubuntu 24.04 (GNOME 46) with regular and Flatpak versions of Text
-Editor. Snap apps are untested.
+Editor, and with the `.deb` version of VS Code. Snap apps are untested.
 
 ## Remove a pin by hand
 
@@ -67,5 +80,5 @@ MenuLibre.
 Unpin your files first, because pins stay after the script is gone. Then run:
 
 ```bash
-rm ~/.local/share/nautilus/scripts/"Pin to app"
+rm -f ~/.local/share/nautilus/scripts/"Pin to app" ~/.local/share/nautilus/scripts/"Pin to VS Code"
 ```
