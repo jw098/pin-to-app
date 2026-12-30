@@ -1,0 +1,96 @@
+#!/usr/bin/python3
+"""Files (Nautilus) script: pin/unpin files in their default app's dock menu.
+Install in ~/.local/share/nautilus/scripts/ and make it executable."""
+import hashlib, os, re, subprocess, sys
+import gi
+from gi.repository import Gio, GLib
+
+
+def notify(msg):
+    try:
+        subprocess.run(["notify-send", "Pin to app", msg], check=False)
+    except FileNotFoundError:
+        print(msg)
+
+
+def quote(s):
+    s = re.sub(r'([\\"`$])', r'\\\1', s)          # Exec quoting
+    s = s.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r")
+    return '"' + s.replace("%", "%%") + '"'
+
+
+def sections(text):
+    """Split into [header, [lines]] blocks."""
+    out = [[None, []]]
+    for line in text.removesuffix("\n").split("\n"):
+        if line.startswith("["):
+            out.append([line.strip(), []])
+        else:
+            out[-1][1].append(line)
+    return out
+
+
+def toggle(path):
+    f = Gio.File.new_for_path(path)
+    name = os.path.basename(path)
+    ctype = f.query_info("standard::content-type", 0, None).get_content_type()
+    app = Gio.AppInfo.get_default_for_type(ctype, False)
+    if app is None or not app.get_id() or not app.get_filename():
+        return f"No default app found for {name}"
+    with open(app.get_filename(), encoding="utf-8") as h:
+        secs = sections(h.read())
+    main = next(s for s in secs if s[0] == "[Desktop Entry]")[1]
+    get = lambda k: next((l.split("=", 1)[1].strip() for l in main
+                          if re.match(k + r"\s*=", l)), "")
+
+    def put(k, v):
+        main[:] = [l for l in main if not re.match(k + r"\s*=", l)]
+        while main and not main[-1].strip():
+            main.pop()
+        main.extend([f"{k}={v}", ""])
+
+    command, pad = re.fullmatch(r"(.*?)((?:\\s)*)", get("Exec")).groups()
+    aid = "pin-" + hashlib.sha1(os.fsencode(path)).hexdigest()[:10]
+    header = f"[Desktop Action {aid}]"
+    actions = [a for a in get("Actions").split(";") if a]
+    if aid in actions:
+        actions.remove(aid)
+        secs = [s for s in secs if s[0] != header]
+        verb = "Unpinned"
+    else:
+        cmd = re.sub(r"\s%[ick]", "", command)
+        uri, quoted = quote(f.get_uri()), quote(path)
+        new = re.sub(r"%[uUfF]", lambda m: uri if m[0] in ("%u", "%U") else quoted, cmd)
+        if new == cmd:
+            new += " " + quoted
+        actions.append(aid)
+        label = name.replace("\\", "\\\\").replace("\n", " ").replace("\r", " ")
+        secs.append([header, [f"Name={label}", f"Exec={new}", ""]])
+        verb = "Pinned"
+    put("Actions", "".join(a + ";" for a in actions))
+    # GNOME only reloads an app if its command, name or icon changed, not its
+    # actions, so vary the number of harmless trailing spaces ("\\s") each time.
+    if command:
+        put("Exec", command + "\\s" * (len(pad) // 2 % 20 + 1))
+    # Otherwise the app itself is asked to run the pin, and ignores it.
+    if get("DBusActivatable").lower() == "true":
+        put("DBusActivatable", "false")
+
+    folder = os.path.join(GLib.get_user_data_dir(), "applications")
+    os.makedirs(folder, exist_ok=True)
+    target = os.path.join(folder, app.get_id())
+    tmp = target + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as h:
+        for head, lines in secs:
+            h.write("".join(l + "\n" for l in ([head] if head else []) + lines))
+    os.replace(tmp, target)
+    return f"{verb} {name} in {app.get_display_name()}"
+
+
+if len(sys.argv) < 2:
+    notify("Select a file on this computer first")
+for arg in sys.argv[1:]:
+    try:
+        notify(toggle(os.path.abspath(arg)))
+    except Exception as e:
+        notify(f"Couldn't pin {os.path.basename(arg)}: {e}")
