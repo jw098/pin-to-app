@@ -57,6 +57,8 @@ system's original launcher.
 - While a program has pins, its local launcher copy doesn't pick up updates to
   the original. Removing the last pin deletes the copy, unless you changed
   something else in it, for example in MenuLibre.
+- If an update moves a program's files, its pins disappear from the dock until
+  you next pin something to that program.
 - If you pin or unpin while the program is open, its dock icon stops showing it
   as running until you close and reopen it.
 
