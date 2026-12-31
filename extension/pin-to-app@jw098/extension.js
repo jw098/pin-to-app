@@ -13,13 +13,19 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {Extension, InjectionManager} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 // Apps whose launcher was renamed, so that their pins aren't lost.
-const RENAMED = {'code.desktop': 'com.microsoft.VSCode.desktop'};
+const RENAMED = {
+    'code.desktop': 'com.microsoft.VSCode.desktop',
+    'code_code.desktop': 'code_com.microsoft.VSCode.desktop',
+};
 
 const PORTAL = 'org.freedesktop.portal.Desktop';
 const PORTAL_PATH = '/org/freedesktop/portal/desktop';
 
 // The most of the screen's height that pins can take up before they scroll.
 const MAX_HEIGHT = 0.4;
+
+// How long to wait for a drive to say whether a pinned file is still there.
+const CHECK_TIMEOUT_MS = 2000;
 
 /** The pins, as {app id: [uri, ...]} in ~/.config/pin-to-app/pins.json. */
 class PinList {
@@ -38,7 +44,14 @@ class PinList {
                 return {};
             throw e;
         }
-        return JSON.parse(new TextDecoder().decode(bytes));
+        const pins = JSON.parse(new TextDecoder().decode(bytes));
+        for (const [before, after] of Object.entries(RENAMED)) {
+            if (pins[before]) {
+                pins[after] = [...new Set([...pins[after] ?? [], ...pins[before]])];
+                delete pins[before];
+            }
+        }
+        return pins;
     }
 
     get(appId) {
@@ -103,7 +116,8 @@ class ScrollSection extends PopupMenu.PopupMenuSection {
     // Call this once the items are there. The scrollbar takes up space even
     // when it isn't needed, so it's only turned on for a list that is too tall.
     limitHeight(maxHeight) {
-        const [, height] = this.box.get_preferred_height(-1);
+        const [, width] = this.box.get_preferred_width(-1);
+        const [, height] = this.box.get_preferred_height(width);
         if (height <= maxHeight)
             return;
         const {scaleFactor} = St.ThemeContext.get_for_stage(global.stage);
@@ -187,23 +201,37 @@ export default class PinToAppExtension extends Extension {
         labels(uris).forEach((label, i) => {
             const item = new PopupMenu.PopupMenuItem(label);
             item.label.x_expand = true;
-            item.label.clutter_text.ellipsize = Pango.EllipsizeMode.MIDDLE;
+            // Wrapped rather than cut short, as any part can be what tells it
+            // apart from another pin.
+            item.label.clutter_text.set({
+                line_wrap: true,
+                line_wrap_mode: Pango.WrapMode.WORD_CHAR,
+                ellipsize: Pango.EllipsizeMode.NONE,
+            });
             item.label.style = 'max-width: 20em;';
             const button = new St.Button({
                 child: new St.Icon({icon_name: 'window-close-symbolic', icon_size: 14}),
                 accessible_name: `Unpin ${label}`,
-                can_focus: true,
                 y_align: Clutter.ActorAlign.CENTER,
             });
             // The row stays until the menu closes. Otherwise the next one would
             // move under the pointer, and a double click would unpin that too.
-            button.connect('clicked', () => {
+            const unpin = () => {
                 if (this._try('Couldn’t unpin the file',
                     () => this._pins.remove(app.id, uris[i]))) {
                     button.reactive = false;
-                    button.can_focus = false;
                     item.setSensitive(false);
                 }
+            };
+            button.connect('clicked', unpin);
+            // The keyboard can't reach a button inside a menu item.
+            item.connect('key-press-event', (_item, event) => {
+                if (![Clutter.KEY_Delete, Clutter.KEY_KP_Delete].includes(event.get_key_symbol()))
+                    return Clutter.EVENT_PROPAGATE;
+                // Holding the key down must not unpin one after another.
+                if (!(event.get_flags() & Clutter.EventFlags.FLAG_REPEATED))
+                    unpin();
+                return Clutter.EVENT_STOP;
             });
             item.add_child(button);
             item.connect('activate', (_item, event) => this._open(app, uris[i], event));
@@ -219,18 +247,38 @@ export default class PinToAppExtension extends Extension {
     _open(app, uri, event) {
         const context = global.create_app_launch_context(event?.get_time() ?? 0, -1);
         const file = Gio.File.new_for_uri(uri);
-        // Without waiting, as a network drive that is down would freeze GNOME.
+        // A network drive that is down may take minutes to answer, or never do.
+        // Don't make GNOME wait for it, and after a while leave it to the app.
+        let done = false;
+        const finish = check => {
+            if (done)
+                return;
+            done = true;
+            this._try('Couldn’t open the pinned file', () => {
+                check();
+                // GLib would silently start the app without the file.
+                if (!app.app_info.supports_uris() && file.get_path() === null)
+                    throw new Error(`Connect to ${file.get_parse_name()} in Files first`);
+                app.app_info.launch_uris([uri], context);
+            });
+        };
+        const timeout = GLib.timeout_add(GLib.PRIORITY_DEFAULT, CHECK_TIMEOUT_MS, () => {
+            finish(() => {});
+            return GLib.SOURCE_REMOVE;
+        });
         file.query_info_async(Gio.FILE_ATTRIBUTE_STANDARD_TYPE, Gio.FileQueryInfoFlags.NONE,
             GLib.PRIORITY_DEFAULT, null, (_file, result) => {
-                this._try('Couldn’t open the pinned file', () => {
+                if (done)
+                    return;
+                GLib.source_remove(timeout);
+                finish(() => {
                     try {
                         file.query_info_finish(result);
                     } catch (e) {
                         if (e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND))
                             throw new Error(`${file.get_parse_name()} was moved or deleted`);
-                        // Leave anything else, such as an unmounted drive, to the app.
+                        // Leave anything else, such as missing permission, to the app.
                     }
-                    app.app_info.launch_uris([uri], context);
                 });
             });
         Main.overview.hide();
@@ -238,6 +286,7 @@ export default class PinToAppExtension extends Extension {
 
     /** Ask for files with the desktop's own dialog, and pin them. */
     _choose(app, directory) {
+        Main.overview.hide();
         const bus = Gio.DBus.session;
         const token = `pin_to_app_${GLib.random_int()}`;
         const sender = bus.get_unique_name().slice(1).replaceAll('.', '_');

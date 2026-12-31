@@ -47,7 +47,8 @@ dock, not your file.
 
 `extension/` has a GNOME Shell extension that adds **Pin a file…** and **Pin a
 folder…** to the right-click menu of every app that can open files. Pins open
-with that app, whatever the default is. Click the ✕ next to a pin to remove it.
+with that app, whatever the default is. Click the ✕ next to a pin to remove it,
+or press Delete while it's selected.
 
 It works with [Dash to Panel](https://github.com/home-sweet-gnome/dash-to-panel)
 and GNOME's own dash, but not yet with the standard Ubuntu dock. It needs GNOME
