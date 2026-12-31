@@ -12,6 +12,10 @@ TO_CODE = TITLE.startswith("Pin to VS Code")
 CODE_IDS = ("com.microsoft.VSCode.desktop", "code.desktop",                 # .deb
             "code_com.microsoft.VSCode.desktop", "code_code.desktop",       # Snap
             "com.visualstudio.code.desktop")                                # Flatpak
+PIN = "[Desktop Action pin-"
+# In launchers this script creates: a hash of the original, so that the copy can
+# be deleted with its last pin, unless something else in it was changed.
+MARK = "X-PinToApp-Original"
 
 
 def notify(msg):
@@ -78,6 +82,44 @@ class Launcher:
                 h.write("".join(l + "\n" for l in ([head] if head else []) + lines))
         os.replace(tmp, target)
 
+    def pins(self):
+        return [s for s in self.secs if s[0] and s[0].startswith(PIN)]
+
+    def unpin(self, aids):
+        """Drop these pins, and return the actions that are left."""
+        gone = [f"[Desktop Action {a}]" for a in aids]
+        self.secs = [s for s in self.secs if s[0] not in gone]
+        return [a for a in self.actions() if a not in aids]
+
+    def fingerprint(self):
+        """A hash of all but the pins and what save() and toggle() change."""
+        actions = [a for a in self.actions() if not a.startswith("pin-")]
+        parts = [f"Exec={self.command()[0]}", f"Actions={';'.join(actions)}"]
+        parts += sorted(l.strip() for l in self.main if l.strip() and not
+                        re.match(rf"(Exec|Actions|DBusActivatable|{MARK})\s*=", l))
+        for sec in self.secs:
+            if sec[1] is not self.main and sec not in self.pins():
+                parts += [sec[0] or ""] + [l.strip() for l in sec[1] if l.strip()]
+        return hashlib.sha1("\n".join(parts).encode()).hexdigest()
+
+    def save_or_delete(self, filename, actions):
+        """Save after unpinning, or delete the copy if it has no more use."""
+        if not self.pins() and not os.path.islink(filename):
+            mark = self.get(MARK)
+            if not mark:        # Not marked, but may still equal the original
+                system = system_launcher(os.path.basename(filename))
+                mark = system and Launcher(system).fingerprint()
+            if mark == self.fingerprint():
+                os.remove(filename)
+                return
+        self.save(filename, actions)
+
+
+def system_launcher(app_id):
+    files = (os.path.join(d, "applications", app_id)
+             for d in GLib.get_system_data_dirs())
+    return next((f for f in files if os.path.isfile(f)), None)
+
 
 def fill(command, uri, path):
     """Put the file into an Exec line in place of its %u, %U, %f or %F."""
@@ -99,13 +141,23 @@ def fill(command, uri, path):
 def pinned_in(folder, aid):
     """Launchers that have this pin, whatever the default app is now."""
     header = f"[Desktop Action {aid}]"
-    for root, _, names in os.walk(folder):
+    seen = set()
+    for root, dirs, names in os.walk(folder, followlinks=True):
+        real = os.path.realpath(root)
+        if real in seen:        # A link to a folder that was already searched
+            dirs.clear()
+            continue
+        seen.add(real)
         for name in names:
             filename = os.path.join(root, name)
             if name.endswith(".desktop") and os.path.isfile(filename):
-                with open(filename, "rb") as h:
-                    if header.encode() in h.read().splitlines():
-                        yield filename
+                try:
+                    with open(filename, "rb") as h:
+                        lines = h.read().splitlines()
+                except OSError:
+                    continue
+                if header.encode() in lines:
+                    yield filename
 
 
 def find_app(f):
@@ -118,9 +170,22 @@ def find_app(f):
 
 def unpin(filename, aid):
     entry = Launcher(filename)
-    entry.secs = [s for s in entry.secs if s[0] != f"[Desktop Action {aid}]"]
-    entry.save(filename, [a for a in entry.actions() if a != aid])
+    entry.save_or_delete(filename, entry.unpin([aid]))
     return entry.get("Name")
+
+
+def old_code_launchers(folder, target, command):
+    """Pinned copies left from before VS Code renamed its launcher."""
+    for app_id in CODE_IDS:
+        filename = os.path.join(folder, app_id)
+        if filename == target or system_launcher(app_id):
+            continue
+        try:
+            old = Launcher(filename)
+        except (OSError, ValueError):
+            continue
+        if old.pins() and old.command()[0] == command:
+            yield filename, old
 
 
 def toggle(path):
@@ -142,9 +207,18 @@ def toggle(path):
     if app is None or not app.get_id() or not app.get_filename():
         return "VS Code not found" if TO_CODE else f"No default app found for {name}"
     # The other script may have pinned it to this same app.
-    if app.get_filename() in pinned_in(folder, other):
-        return f"Unpinned {name} from {unpin(app.get_filename(), other)}"
-    entry = Launcher(app.get_filename())
+    # Work on the user's own launcher if there is one, which may be in a subfolder.
+    # Check for it here, as GLib may not have noticed one that was just created.
+    source = target = app.get_filename()
+    if not source.startswith(folder + os.sep):
+        target = os.path.join(folder, app.get_id())
+        if os.path.isfile(target):
+            source = target
+    if source in pinned_in(folder, other):
+        return f"Unpinned {name} from {unpin(source, other)}"
+    entry = Launcher(source)
+    if source != target:
+        entry.put(MARK, entry.fingerprint())
     command = entry.command()[0]
     if not command:
         raise ValueError(f"{app.get_display_name()} has no command to open files")
@@ -158,17 +232,22 @@ def toggle(path):
                 raise ValueError(f"it would break {app.get_display_name()}'s own menu")
         entry.put("DBusActivatable", "false")
 
-    cmd = re.sub(r"\s%[ick]", "", command)
     label = name.replace("\\", "\\\\").replace("\n", " ").replace("\r", " ")
     entry.secs.append([f"[Desktop Action {aid}]", [
-        f"Name={label}", f"Exec={fill(cmd, f.get_uri(), path)}", ""]])
-    # Write back to the launcher in use if it's already the user's own, as it
-    # may be in a subfolder. Otherwise make a local copy.
-    target = app.get_filename()
-    if not target.startswith(folder + os.sep):
-        target = os.path.join(folder, app.get_id())
+        f"Name={label}", f"Exec={fill(command, f.get_uri(), path)}", ""]])
+    actions = entry.actions() + [aid]
+    moved = []
+    if app.get_id() in CODE_IDS:
+        for filename, old in old_code_launchers(folder, target, command):
+            pins = {s[0][len("[Desktop Action "):-1]: s for s in old.pins()}
+            for pin in [p for p in pins if p not in actions]:
+                entry.secs.append(pins[pin])
+                actions.append(pin)
+            moved.append((filename, old, old.unpin(pins)))
     os.makedirs(folder, exist_ok=True)
-    entry.save(target, entry.actions() + [aid])
+    entry.save(target, actions)
+    for filename, old, left in moved:       # Only once they're saved in the new one
+        old.save_or_delete(filename, left)
     return f"Pinned {name} in {app.get_display_name()}"
 
 

@@ -54,8 +54,9 @@ system's original launcher.
 
 - Files are pinned only to their default program or VS Code.
 - Moving or renaming a file breaks its pin.
-- The local launcher copy doesn't pick up later updates to the original, and it
-  stays after the last pin is removed.
+- While a program has pins, its local launcher copy doesn't pick up updates to
+  the original. Removing the last pin deletes the copy, unless you changed
+  something else in it, for example in MenuLibre.
 - If you pin or unpin while the program is open, its dock icon stops showing it
   as running until you close and reopen it.
 
