@@ -1,0 +1,236 @@
+// Adds pinned files and folders to the right-click menu of apps, in Dash to
+// Panel and anywhere else that uses GNOME Shell's own app menu.
+import Clutter from 'gi://Clutter';
+import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
+import Pango from 'gi://Pango';
+import St from 'gi://St';
+
+import * as AppMenu from 'resource:///org/gnome/shell/ui/appMenu.js';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
+import {Extension, InjectionManager} from 'resource:///org/gnome/shell/extensions/extension.js';
+
+// Apps whose launcher was renamed, so that their pins aren't lost.
+const RENAMED = {'code.desktop': 'com.microsoft.VSCode.desktop'};
+
+const PORTAL = 'org.freedesktop.portal.Desktop';
+const PORTAL_PATH = '/org/freedesktop/portal/desktop';
+
+/** The pins, as {app id: [uri, ...]} in ~/.config/pin-to-app/pins.json. */
+class PinList {
+    constructor() {
+        this._file = Gio.File.new_for_path(GLib.build_filenamev(
+            [GLib.get_user_config_dir(), 'pin-to-app', 'pins.json']));
+    }
+
+    // Read each time, as the file is tiny and other programs may change it.
+    _load() {
+        let bytes;
+        try {
+            [, bytes] = this._file.load_contents(null);
+        } catch (e) {
+            if (e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND))
+                return {};
+            throw e;
+        }
+        return JSON.parse(new TextDecoder().decode(bytes));
+    }
+
+    get(appId) {
+        return this._load()[RENAMED[appId] ?? appId] ?? [];
+    }
+
+    _change(appId, change) {
+        const key = RENAMED[appId] ?? appId;
+        const pins = this._load();
+        pins[key] = change(pins[key] ?? []);
+        if (!pins[key].length)
+            delete pins[key];
+        GLib.mkdir_with_parents(this._file.get_parent().get_path(), 0o700);
+        this._file.replace_contents(
+            new TextEncoder().encode(`${JSON.stringify(pins, null, 2)}\n`),
+            null, false, Gio.FileCreateFlags.NONE, null);
+    }
+
+    add(appId, uris) {
+        this._change(appId, old => [...new Set([...old, ...uris])]);
+    }
+
+    remove(appId, uri) {
+        this._change(appId, old => old.filter(u => u !== uri));
+    }
+}
+
+/** Names for a menu, with the folder added to those that are the same. */
+function labels(uris) {
+    const files = uris.map(uri => Gio.File.new_for_uri(uri));
+    const names = files.map(f => GLib.filename_display_name(f.get_basename() ?? f.get_uri()));
+    return names.map((name, i) => {
+        const parent = files[i].get_parent()?.get_basename();
+        const repeated = names.indexOf(name) !== names.lastIndexOf(name);
+        return repeated && parent
+            ? `${name} (${GLib.filename_display_name(parent)})` : name;
+    });
+}
+
+export default class PinToAppExtension extends Extension {
+    enable() {
+        this._pins = new PinList();
+        this._sections = new Map();     // Open menu → the section added to it
+        this._requests = new Set();     // File choosers that are still open
+        this._injections = new InjectionManager();
+        const extension = this;
+        this._injections.overrideMethod(AppMenu.AppMenu.prototype, 'open',
+            original => function (...args) {
+                // The menu must still open if something goes wrong here.
+                try {
+                    extension._addSection(this);
+                } catch (e) {
+                    logError(e, 'Pin to app');
+                }
+                original.call(this, ...args);
+            });
+    }
+
+    disable() {
+        this._injections.clear();
+        this._injections = null;
+        for (const id of this._requests)
+            Gio.DBus.session.signal_unsubscribe(id);
+        this._requests = null;
+        for (const section of [...this._sections.values()])
+            section.destroy();
+        this._sections = null;
+        this._pins = null;
+    }
+
+    _addSection(menu) {
+        this._sections.get(menu)?.destroy();
+        const app = menu._app;
+        if (!app?.app_info)
+            return;
+
+        // GNOME hides a separator at the start of a section, so it goes outside.
+        const separator = new PopupMenu.PopupSeparatorMenuItem();
+        const section = new PopupMenu.PopupMenuSection();
+        this._sections.set(menu, section);
+        section.connect('destroy', () => {
+            this._sections?.delete(menu);
+            separator.destroy();
+        });
+        // Below the app's own entries, such as "New Window".
+        const items = menu._getMenuItems();
+        const position = items.indexOf(menu._actionSection) + 1 || items.length;
+        menu.addMenuItem(separator, position);
+        menu.addMenuItem(section, position + 1);
+        this._fill(section, menu, app);
+    }
+
+    _fill(section, menu, app) {
+        section.removeAll();
+        let uris;
+        try {
+            uris = this._pins.get(app.id);
+        } catch (e) {
+            this._error('Couldn’t read the pinned files', e);
+            return;
+        }
+        const info = app.app_info;
+        if (!uris.length && !info.supports_files() && !info.supports_uris())
+            return;
+
+        labels(uris).forEach((label, i) => {
+            const item = new PopupMenu.PopupMenuItem(label);
+            item.label.x_expand = true;
+            item.label.clutter_text.ellipsize = Pango.EllipsizeMode.MIDDLE;
+            item.label.style = 'max-width: 20em;';
+            const button = new St.Button({
+                child: new St.Icon({icon_name: 'window-close-symbolic', icon_size: 14}),
+                accessible_name: `Unpin ${label}`,
+                can_focus: true,
+                y_align: Clutter.ActorAlign.CENTER,
+            });
+            button.connect('clicked', () => {
+                this._try('Couldn’t unpin the file', () => this._pins.remove(app.id, uris[i]));
+                // Not now, as this would destroy the button during its own click.
+                GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+                    if (this._sections?.get(menu) === section)
+                        this._fill(section, menu, app);
+                    return GLib.SOURCE_REMOVE;
+                });
+            });
+            item.add_child(button);
+            item.connect('activate', (_item, event) => this._open(app, uris[i], event));
+            section.addMenuItem(item);
+        });
+        section.addAction('Pin a file…', () => this._choose(app, false));
+        section.addAction('Pin a folder…', () => this._choose(app, true));
+    }
+
+    _open(app, uri, event) {
+        const file = Gio.File.new_for_uri(uri);
+        this._try('Couldn’t open the pinned file', () => {
+            if (file.is_native() && !file.query_exists(null))
+                throw new Error(`${file.get_path()} was moved or deleted`);
+            const context = global.create_app_launch_context(event?.get_time() ?? 0, -1);
+            app.app_info.launch_uris([uri], context);
+        });
+        Main.overview.hide();
+    }
+
+    /** Ask for files with the desktop's own dialog, and pin them. */
+    _choose(app, directory) {
+        const bus = Gio.DBus.session;
+        const token = `pin_to_app_${GLib.random_int()}`;
+        const sender = bus.get_unique_name().slice(1).replaceAll('.', '_');
+        const failed = 'Couldn’t show the file chooser';
+        const id = bus.signal_subscribe(PORTAL, 'org.freedesktop.portal.Request',
+            'Response', `${PORTAL_PATH}/request/${sender}/${token}`, null,
+            Gio.DBusSignalFlags.NONE, (_bus, _sender, _path, _iface, _signal, params) => {
+                this._finish(id);
+                const [response, results] = params.recursiveUnpack();
+                if (response === 0 && results.uris?.length) {
+                    this._try('Couldn’t pin the file',
+                        () => this._pins.add(app.id, results.uris));
+                }
+            });
+        this._requests.add(id);
+
+        const what = directory ? 'folders' : 'files';
+        bus.call(PORTAL, PORTAL_PATH, 'org.freedesktop.portal.FileChooser', 'OpenFile',
+            new GLib.Variant('(ssa{sv})', ['', `Pin ${what} to ${app.get_name()}`, {
+                handle_token: new GLib.Variant('s', token),
+                accept_label: new GLib.Variant('s', 'Pin'),
+                multiple: new GLib.Variant('b', true),
+                directory: new GLib.Variant('b', directory),
+            }]), null, Gio.DBusCallFlags.NONE, -1, null, (_bus, result) => {
+                try {
+                    bus.call_finish(result);
+                } catch (e) {
+                    if (this._finish(id))
+                        this._error(failed, e);
+                }
+            });
+    }
+
+    _finish(id) {
+        if (!this._requests?.delete(id))
+            return false;
+        Gio.DBus.session.signal_unsubscribe(id);
+        return true;
+    }
+
+    _try(message, action) {
+        try {
+            action();
+        } catch (e) {
+            this._error(message, e);
+        }
+    }
+
+    _error(message, e) {
+        logError(e, 'Pin to app');
+        Main.notifyError(message, e.message);
+    }
+}

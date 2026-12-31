@@ -43,6 +43,31 @@ Changes take about 5 seconds to reach the dock. You don't need to log out.
 The **Unpin** entry in the dock's own menu removes the whole program from the
 dock, not your file.
 
+## Prototype: pin from the dock
+
+`extension/` has a GNOME Shell extension that adds **Pin a file…** and **Pin a
+folder…** to the right-click menu of every app that can open files. Pins open
+with that app, whatever the default is. Click the ✕ next to a pin to remove it.
+
+It works with [Dash to Panel](https://github.com/home-sweet-gnome/dash-to-panel)
+and GNOME's own dash, but not yet with the standard Ubuntu dock. It needs GNOME
+46, as in Ubuntu 24.04. To install it, run this from this folder:
+
+```bash
+mkdir -p ~/.local/share/gnome-shell/extensions && cp -r extension/pin-to-app@jw098 ~/.local/share/gnome-shell/extensions/
+```
+
+Log out and back in, then turn it on:
+
+```bash
+gnome-extensions enable pin-to-app@jw098
+```
+
+It doesn't change any launchers. Its pins are in
+`~/.config/pin-to-app/pins.json`, separate from the pins made by the script.
+
+The rest of this page is about the script.
+
 ## How it works
 
 The script copies the program's launcher (`.desktop` file) to
