@@ -4,7 +4,10 @@ Windows-style "pin file to program" for Ubuntu (GNOME). Pin a file from the
 Files app, and it appears when you right-click its default program in the dock.
 You can also pin folders and files to VS Code.
 
-## Install
+## Install the script
+
+To pin from the dock instead, see
+[the extension](#prototype-pin-from-the-dock).
 
 1. Check that Python can use GNOME's libraries. This should print `ok`:
 
@@ -27,7 +30,7 @@ You can also pin folders and files to VS Code.
    install -D -m 755 "Pin to app" ~/.local/share/nautilus/scripts/"Pin to VS Code"
    ```
 
-To update, run `git pull` and repeat the install commands you used.
+To update the script, run `git pull` and repeat the install commands you used.
 
 ## Use
 
@@ -67,6 +70,27 @@ gnome-extensions enable pin-to-app@jw098
 It doesn't change any launchers. Its pins are in
 `~/.config/pin-to-app/pins.json`, separate from the pins made by the script.
 
+### Update the extension
+
+Run `git pull`, repeat the copy command above, then log out and back in. Your
+pins are kept.
+
+### Uninstall the extension
+
+```bash
+gnome-extensions disable pin-to-app@jw098
+```
+
+```bash
+rm -r ~/.local/share/gnome-shell/extensions/pin-to-app@jw098
+```
+
+Your list of pins is kept in case you reinstall. To delete it too:
+
+```bash
+rm -r ~/.config/pin-to-app
+```
+
 The rest of this page is about the script.
 
 ## How it works
@@ -104,7 +128,7 @@ To remove all of a program's pins, delete its `.desktop` file from that folder.
 This also removes any other changes you made to that launcher, for example in
 MenuLibre.
 
-## Uninstall
+## Uninstall the script
 
 Unpin your files first, because pins stay after the script is gone. Then run:
 
