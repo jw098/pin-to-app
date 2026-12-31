@@ -141,7 +141,7 @@ export default class PinToAppExtension extends Extension {
                 } catch (e) {
                     logError(e, 'Pin to app');
                 }
-                original.call(this, ...args);
+                return original.call(this, ...args);
             });
     }
 

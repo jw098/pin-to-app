@@ -2,6 +2,6 @@
   "uuid": "pin-to-app@jw098",
   "name": "Pin to app",
   "description": "Pin files and folders to an app's right-click menu in the dock.",
-  "shell-version": ["46"],
+  "shell-version": ["46", "50", "51"],
   "url": "https://github.com/jw098/pin-to-app"
 }

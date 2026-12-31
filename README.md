@@ -54,8 +54,9 @@ with that app, whatever the default is. Click the ✕ next to a pin to remove it
 or press Delete while it's selected.
 
 It works with [Dash to Panel](https://github.com/home-sweet-gnome/dash-to-panel)
-and GNOME's own dash, but not yet with the standard Ubuntu dock. It needs GNOME
-46, as in Ubuntu 24.04. To install it, run this from this folder:
+and GNOME's own dash, but not yet with the standard Ubuntu dock. It works on
+GNOME 46, 50 and 51, as in Ubuntu 24.04, 26.04 and 26.10. To install it, run
+this from this folder:
 
 ```bash
 mkdir -p ~/.local/share/gnome-shell/extensions && cp -r extension/pin-to-app@jw098 ~/.local/share/gnome-shell/extensions/
@@ -113,7 +114,8 @@ system's original launcher.
   as running until you close and reopen it.
 
 Tested on Ubuntu 24.04 (GNOME 46) with regular and Flatpak versions of Text
-Editor, and with the `.deb` version of VS Code. Snap apps are untested.
+Editor, and with the `.deb` version of VS Code. Pinning and unpinning were also
+checked on Ubuntu 26.04 and 26.10. Snap apps are untested.
 
 ## Remove a pin by hand
 
