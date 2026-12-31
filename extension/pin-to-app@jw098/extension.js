@@ -6,6 +6,7 @@ import GLib from 'gi://GLib';
 import Pango from 'gi://Pango';
 import St from 'gi://St';
 
+import {ensureActorVisibleInScrollView} from 'resource:///org/gnome/shell/misc/animationUtils.js';
 import * as AppMenu from 'resource:///org/gnome/shell/ui/appMenu.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
@@ -16,6 +17,9 @@ const RENAMED = {'code.desktop': 'com.microsoft.VSCode.desktop'};
 
 const PORTAL = 'org.freedesktop.portal.Desktop';
 const PORTAL_PATH = '/org/freedesktop/portal/desktop';
+
+// The most of the screen's height that pins can take up before they scroll.
+const MAX_HEIGHT = 0.4;
 
 /** The pins, as {app id: [uri, ...]} in ~/.config/pin-to-app/pins.json. */
 class PinList {
@@ -62,23 +66,57 @@ class PinList {
     }
 }
 
-/** Names for a menu, with the folder added to those that are the same. */
+/** Names for a menu, with enough of the path to tell apart those that are the same. */
 function labels(uris) {
-    const files = uris.map(uri => Gio.File.new_for_uri(uri));
-    const names = files.map(f => GLib.filename_display_name(f.get_basename() ?? f.get_uri()));
-    return names.map((name, i) => {
-        const parent = files[i].get_parent()?.get_basename();
-        const repeated = names.indexOf(name) !== names.lastIndexOf(name);
-        return repeated && parent
-            ? `${name} (${GLib.filename_display_name(parent)})` : name;
+    const paths = uris.map(uri => Gio.File.new_for_uri(uri).get_parse_name().split('/'));
+    const label = (path, depth) => {
+        const name = path.at(-1) || path.join('/');
+        return depth ? `${name} (${path.slice(-1 - depth, -1).join('/') || '/'})` : name;
+    };
+    return paths.map(path => {
+        let depth = 0;
+        while (depth < path.length - 1 &&
+               paths.some(p => p !== path && label(p, depth) === label(path, depth)))
+            depth++;
+        return label(path, depth);
     });
+}
+
+/** Part of a menu that scrolls when it's too tall. */
+class ScrollSection extends PopupMenu.PopupMenuSection {
+    constructor() {
+        super();
+        this.actor = new St.ScrollView({
+            hscrollbar_policy: St.PolicyType.NEVER,
+            vscrollbar_policy: St.PolicyType.NEVER,
+            child: this.box,
+        });
+        this.actor._delegate = this;
+    }
+
+    addMenuItem(item, position) {
+        super.addMenuItem(item, position);
+        item.connect('key-focus-in',
+            () => ensureActorVisibleInScrollView(this.actor, item));
+    }
+
+    // Call this once the items are there. The scrollbar takes up space even
+    // when it isn't needed, so it's only turned on for a list that is too tall.
+    limitHeight(maxHeight) {
+        const [, height] = this.box.get_preferred_height(-1);
+        if (height <= maxHeight)
+            return;
+        const {scaleFactor} = St.ThemeContext.get_for_stage(global.stage);
+        this.actor.style = `max-height: ${Math.floor(maxHeight / scaleFactor)}px;`;
+        this.actor.vscrollbar_policy = St.PolicyType.AUTOMATIC;
+    }
 }
 
 export default class PinToAppExtension extends Extension {
     enable() {
         this._pins = new PinList();
         this._sections = new Map();     // Open menu → the section added to it
-        this._requests = new Set();     // File choosers that are still open
+        this._requests = new Map();     // Open file choosers: signal id → path
         this._injections = new InjectionManager();
         const extension = this;
         this._injections.overrideMethod(AppMenu.AppMenu.prototype, 'open',
@@ -96,8 +134,13 @@ export default class PinToAppExtension extends Extension {
     disable() {
         this._injections.clear();
         this._injections = null;
-        for (const id of this._requests)
+        // This also runs when the screen locks. Close the file choosers, as
+        // nothing would be left to pin what is chosen in them.
+        for (const [id, path] of this._requests) {
             Gio.DBus.session.signal_unsubscribe(id);
+            Gio.DBus.session.call(PORTAL, path, 'org.freedesktop.portal.Request',
+                'Close', null, null, Gio.DBusCallFlags.NONE, -1, null, null);
+        }
         this._requests = null;
         for (const section of [...this._sections.values()])
             section.destroy();
@@ -128,7 +171,6 @@ export default class PinToAppExtension extends Extension {
     }
 
     _fill(section, menu, app) {
-        section.removeAll();
         let uris;
         try {
             uris = this._pins.get(app.id);
@@ -140,6 +182,8 @@ export default class PinToAppExtension extends Extension {
         if (!uris.length && !info.supports_files() && !info.supports_uris())
             return;
 
+        const pinned = new ScrollSection();
+        section.addMenuItem(pinned);
         labels(uris).forEach((label, i) => {
             const item = new PopupMenu.PopupMenuItem(label);
             item.label.x_expand = true;
@@ -151,31 +195,44 @@ export default class PinToAppExtension extends Extension {
                 can_focus: true,
                 y_align: Clutter.ActorAlign.CENTER,
             });
+            // The row stays until the menu closes. Otherwise the next one would
+            // move under the pointer, and a double click would unpin that too.
             button.connect('clicked', () => {
-                this._try('Couldn’t unpin the file', () => this._pins.remove(app.id, uris[i]));
-                // Not now, as this would destroy the button during its own click.
-                GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
-                    if (this._sections?.get(menu) === section)
-                        this._fill(section, menu, app);
-                    return GLib.SOURCE_REMOVE;
-                });
+                if (this._try('Couldn’t unpin the file',
+                    () => this._pins.remove(app.id, uris[i]))) {
+                    button.reactive = false;
+                    button.can_focus = false;
+                    item.setSensitive(false);
+                }
             });
             item.add_child(button);
             item.connect('activate', (_item, event) => this._open(app, uris[i], event));
-            section.addMenuItem(item);
+            pinned.addMenuItem(item);
         });
+        const monitor = Main.layoutManager.findMonitorForActor(menu.sourceActor) ??
+            Main.layoutManager.primaryMonitor;
+        pinned.limitHeight(monitor.height * MAX_HEIGHT);
         section.addAction('Pin a file…', () => this._choose(app, false));
         section.addAction('Pin a folder…', () => this._choose(app, true));
     }
 
     _open(app, uri, event) {
+        const context = global.create_app_launch_context(event?.get_time() ?? 0, -1);
         const file = Gio.File.new_for_uri(uri);
-        this._try('Couldn’t open the pinned file', () => {
-            if (file.is_native() && !file.query_exists(null))
-                throw new Error(`${file.get_path()} was moved or deleted`);
-            const context = global.create_app_launch_context(event?.get_time() ?? 0, -1);
-            app.app_info.launch_uris([uri], context);
-        });
+        // Without waiting, as a network drive that is down would freeze GNOME.
+        file.query_info_async(Gio.FILE_ATTRIBUTE_STANDARD_TYPE, Gio.FileQueryInfoFlags.NONE,
+            GLib.PRIORITY_DEFAULT, null, (_file, result) => {
+                this._try('Couldn’t open the pinned file', () => {
+                    try {
+                        file.query_info_finish(result);
+                    } catch (e) {
+                        if (e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.NOT_FOUND))
+                            throw new Error(`${file.get_parse_name()} was moved or deleted`);
+                        // Leave anything else, such as an unmounted drive, to the app.
+                    }
+                    app.app_info.launch_uris([uri], context);
+                });
+            });
         Main.overview.hide();
     }
 
@@ -184,9 +241,9 @@ export default class PinToAppExtension extends Extension {
         const bus = Gio.DBus.session;
         const token = `pin_to_app_${GLib.random_int()}`;
         const sender = bus.get_unique_name().slice(1).replaceAll('.', '_');
-        const failed = 'Couldn’t show the file chooser';
+        const path = `${PORTAL_PATH}/request/${sender}/${token}`;
         const id = bus.signal_subscribe(PORTAL, 'org.freedesktop.portal.Request',
-            'Response', `${PORTAL_PATH}/request/${sender}/${token}`, null,
+            'Response', path, null,
             Gio.DBusSignalFlags.NONE, (_bus, _sender, _path, _iface, _signal, params) => {
                 this._finish(id);
                 const [response, results] = params.recursiveUnpack();
@@ -195,7 +252,7 @@ export default class PinToAppExtension extends Extension {
                         () => this._pins.add(app.id, results.uris));
                 }
             });
-        this._requests.add(id);
+        this._requests.set(id, path);
 
         const what = directory ? 'folders' : 'files';
         bus.call(PORTAL, PORTAL_PATH, 'org.freedesktop.portal.FileChooser', 'OpenFile',
@@ -209,7 +266,7 @@ export default class PinToAppExtension extends Extension {
                     bus.call_finish(result);
                 } catch (e) {
                     if (this._finish(id))
-                        this._error(failed, e);
+                        this._error('Couldn’t show the file chooser', e);
                 }
             });
     }
@@ -224,8 +281,10 @@ export default class PinToAppExtension extends Extension {
     _try(message, action) {
         try {
             action();
+            return true;
         } catch (e) {
             this._error(message, e);
+            return false;
         }
     }
 
